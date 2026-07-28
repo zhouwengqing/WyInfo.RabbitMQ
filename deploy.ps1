@@ -29,9 +29,13 @@ if ($Rollback) {
 Write-Host ""
 
 # Check Docker
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $null = docker info 2>&1
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[ERROR] Docker is not running" -ForegroundColor Red
+$dockerOk = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEAP
+if (-not $dockerOk) {
+    Write-Host "[ERROR] Docker is not running, please start Docker Desktop first" -ForegroundColor Red
     Read-Host "Press Enter to exit"
     exit 1
 }
@@ -45,10 +49,29 @@ if (-not (Test-Path $envFile)) {
 CLIP_MODEL_DIR=D:/SW/Tools/clip-onnx
 IMAGE_DIR=D:/Images
 APP_ENV=Docker
+
+# Registry 认证（deploy.ps1 推送前自动登录）
+REGISTRY_USER=zwq
+REGISTRY_PASSWORD=your_password_here
 "@ | Out-File -FilePath $envFile -Encoding UTF8
     Write-Host "      Created: $envFile" -ForegroundColor DarkGray
-    Write-Host "      Please check paths are correct!" -ForegroundColor Yellow
+    Write-Host "      Please check paths and registry password!" -ForegroundColor Yellow
     Write-Host ""
+}
+
+# Read registry credentials from .env (use .NET API for reliable UTF-8 reading)
+$registryUser = ""
+$registryPassword = ""
+if (Test-Path $envFile) {
+    $envContent = [System.IO.File]::ReadAllText($envFile, [System.Text.Encoding]::UTF8)
+    foreach ($line in $envContent.Split("`n")) {
+        $line = $line.Trim()
+        if ($line -match '^\s*REGISTRY_USER=(.+)$') {
+            $registryUser = $Matches[1].Trim()
+        } elseif ($line -match '^\s*REGISTRY_PASSWORD=(.+)$') {
+            $registryPassword = $Matches[1].Trim()
+        }
+    }
 }
 
 # ── Helper: list backup tags sorted by time (newest first) ──
@@ -147,10 +170,14 @@ if ($currentImage) {
 Write-Host ""
 
 # ── Step 2: Build new image (old container still running) ──
-Write-Host "[2/5] Building new image..." -ForegroundColor Cyan
+Write-Host "[2/5] Building new image (--no-cache)..." -ForegroundColor Cyan
 $buildStart = Get-Date
-docker-compose build app
-if ($LASTEXITCODE -ne 0) {
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+docker-compose build --no-cache app
+$buildExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEAP
+if ($buildExit -ne 0) {
     Write-Host ""
     Write-Host "[ERROR] Build failed" -ForegroundColor Red
     Read-Host "Press Enter to exit"
@@ -158,37 +185,58 @@ if ($LASTEXITCODE -ne 0) {
 }
 $buildSec = [math]::Round(((Get-Date) - $buildStart).TotalSeconds)
 Write-Host "      Build done in ${buildSec}s" -ForegroundColor DarkGray
+# Ensure local tag points to the freshly built image
+docker tag "${RegistryImage}:latest" "${ImageName}:latest" 2>$null
 Write-Host ""
 
-# ── Step 3: Push to Registry ──
+# ── Step 3: Push to Registry (HTTPS with self-signed cert) ──
+$pushOk = $false
 if (-not $NoPush) {
-    # Generate version tag: use -Version param, or auto-generate date-based
     $versionTag = if ($Version) { $Version } else { Get-Date -Format "yyyyMMdd_HHmm" }
 
-    Write-Host "[3/5] Pushing to Registry ($RegistryUrl)..." -ForegroundColor Cyan
+    # Login to Registry
+    if ($registryUser -and $registryPassword -and $registryPassword -ne "your_password_here") {
+        Write-Host "[3/5] Pushing to Registry ($RegistryUrl)..." -ForegroundColor Cyan
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $registryPassword | docker login $RegistryUrl -u $registryUser --password-stdin 2>$null | Out-Null
+        $ErrorActionPreference = $prevEAP
+    } else {
+        Write-Host "[3/5] Pushing to Registry ($RegistryUrl)..." -ForegroundColor Cyan
+        Write-Host "      [WARN] No registry credentials in .env" -ForegroundColor Yellow
+    }
     Write-Host "      Tags: latest, $versionTag" -ForegroundColor DarkGray
     $pushStart = Get-Date
+
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
 
     # Push latest
     docker tag "${ImageName}:latest" "${RegistryImage}:latest"
     docker push "${RegistryImage}:latest"
     if ($LASTEXITCODE -eq 0) {
+        $pushOk = $true
         # Push version tag
         docker tag "${ImageName}:latest" "${RegistryImage}:${versionTag}"
         docker push "${RegistryImage}:${versionTag}" 2>$null | Out-Null
-
         # Push git commit hash
         $commitHash = (git rev-parse --short HEAD 2>$null).Trim()
         if ($commitHash) {
             docker tag "${ImageName}:latest" "${RegistryImage}:${commitHash}"
             docker push "${RegistryImage}:${commitHash}" 2>$null | Out-Null
         }
-
         $pushSec = [math]::Round(((Get-Date) - $pushStart).TotalSeconds)
         Write-Host "      Pushed in ${pushSec}s" -ForegroundColor DarkGray
     } else {
-        Write-Host "      [WARN] Push failed, local will still run the built image" -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "[ERROR] Push to Registry failed!" -ForegroundColor Red
+        Write-Host "        Server and other machines will NOT get this update." -ForegroundColor Red
+        Write-Host ""
+        $ErrorActionPreference = $prevEAP
+        Read-Host "Press Enter to exit"
+        exit 1
     }
+    $ErrorActionPreference = $prevEAP
     Write-Host ""
 } else {
     Write-Host "[3/5] Push skipped (-NoPush)" -ForegroundColor DarkGray
@@ -196,17 +244,24 @@ if (-not $NoPush) {
 }
 
 # ── Step 4: Pull from Registry & swap ──
-Write-Host "[4/5] Pulling from Registry & switching..." -ForegroundColor Cyan
+Write-Host "[4/5] Switching container..." -ForegroundColor Cyan
 $swapStart = Get-Date
 
-# Pull the registry image (if push succeeded)
-if (-not $NoPush) {
-    $env:APP_IMAGE = "${RegistryImage}:latest"
-    docker-compose pull app 2>$null | Out-Null
+# Always use locally built image (already tagged as mq-app:latest in Step 2)
+# Registry push was for other machines, no need to pull back
+$env:APP_IMAGE = "${ImageName}:latest"
+if ($pushOk) {
+    Write-Host "      Using locally built image (registry synced)" -ForegroundColor DarkGray
+} else {
+    Write-Host "      Using locally built image (-NoPush)" -ForegroundColor Yellow
 }
 
+$prevEAP2 = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 docker-compose up -d --force-recreate --remove-orphans app
-if ($LASTEXITCODE -ne 0) {
+$exitCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEAP2
+if ($exitCode -ne 0) {
     Write-Host ""
     Write-Host "[ERROR] Failed to start" -ForegroundColor Red
     Read-Host "Press Enter to exit"
@@ -218,7 +273,9 @@ Write-Host ""
 
 # ── Step 5: Clean dangling images ──
 Write-Host "[5/5] Cleaning dangling images..." -ForegroundColor Cyan
+$ErrorActionPreference = "Continue"
 docker image prune -f 2>$null | Out-Null
+$ErrorActionPreference = "Stop"
 Write-Host ""
 
 # ── Health check ──

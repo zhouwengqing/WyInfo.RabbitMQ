@@ -23,7 +23,7 @@ public sealed class TextSearchController : ControllerBase
     public async Task<IActionResult> BuildIndex([FromBody] BuildIndexRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.FilePath))
-            return BadRequest("文件路径不能为空");
+            return BadRequest("文件路径不能为空--测试--再次测试--在在测试");
 
         if (!System.IO.File.Exists(request.FilePath))
             return NotFound($"文件不存在: {request.FilePath}");

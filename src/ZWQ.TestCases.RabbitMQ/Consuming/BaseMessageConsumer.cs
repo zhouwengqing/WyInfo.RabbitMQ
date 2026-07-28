@@ -33,6 +33,7 @@ public abstract class BaseMessageConsumer<TMessage> : BackgroundService
 
     private readonly object _channelLock = new();
     private bool _recovering;
+    private readonly SemaphoreSlim _concurrencyLimiter;
 
     protected BaseMessageConsumer(
         RabbitMqConnectionManager connectionManager,
@@ -46,6 +47,9 @@ public abstract class BaseMessageConsumer<TMessage> : BackgroundService
         _logger = logger;
         _scopeFactory = scopeFactory;
         _mqOptions = mqOptions.Value;
+        _concurrencyLimiter = new SemaphoreSlim(
+            _mqOptions.MaxConcurrentMessages,
+            _mqOptions.MaxConcurrentMessages);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -108,7 +112,7 @@ public abstract class BaseMessageConsumer<TMessage> : BackgroundService
                 };
                 _channel.QueueDeclare(_config.QueueName, durable: true, exclusive: false, autoDelete: false, arguments: queueArgs);
                 _channel.QueueBind(_config.QueueName, _config.ExchangeName, _config.RoutingKey);
-                _channel.BasicQos(0, 1, false);
+                _channel.BasicQos(0, (ushort)_mqOptions.MaxConcurrentMessages, false);
 
                 var consumer = new EventingBasicConsumer(_channel);
                 consumer.Received += OnMessageReceived;
@@ -134,6 +138,8 @@ public abstract class BaseMessageConsumer<TMessage> : BackgroundService
         var messageText = Encoding.UTF8.GetString(body);
         var sw = Stopwatch.StartNew();
 
+        // SemaphoreSlim 限流：控制同时处理的消息数量
+        await _concurrencyLimiter.WaitAsync();
         try
         {
             var message = JsonSerializer.Deserialize<TMessage>(messageText);
@@ -207,6 +213,10 @@ public abstract class BaseMessageConsumer<TMessage> : BackgroundService
             }
 
             SafeNack(deliveryTag);
+        }
+        finally
+        {
+            _concurrencyLimiter.Release();
         }
     }
 
@@ -287,5 +297,5 @@ public abstract class BaseMessageConsumer<TMessage> : BackgroundService
     /// <summary>获取消息幂等 ID，子类必须实现</summary>
     protected abstract string GetMessageId(TMessage message);
 
-    public override void Dispose() { CleanupChannel(); base.Dispose(); }
+    public override void Dispose() { CleanupChannel(); _concurrencyLimiter.Dispose(); base.Dispose(); }
 }

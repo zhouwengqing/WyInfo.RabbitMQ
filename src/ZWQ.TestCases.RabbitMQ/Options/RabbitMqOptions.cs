@@ -31,6 +31,10 @@ public class RabbitMqOptions
     /// <summary>业务逻辑最大重试次数（指数退避）</summary>
     public int MaxRetryCount { get; set; } = 3;
 
+    // ---------- 并发控制 ----------
+    /// <summary>同时处理的最大消息数（SemaphoreSlim 限流）</summary>
+    public int MaxConcurrentMessages { get; set; } = 5;
+
     // ---------- 连接恢复 ----------
     /// <summary>启动时连接 RabbitMQ 的最大重试次数</summary>
     public int ConnectionRetryCount { get; set; } = 5;
